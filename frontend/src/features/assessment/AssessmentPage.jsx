@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import apiClient from "../../api/apiClient";
 import { useFullscreenContext } from "../../context/FullscreenContext";
@@ -9,6 +9,8 @@ import ViolationWarningModal from "../shared/ViolationWarningModal";
 import { ToastContainer, useToast } from "../shared/Toast";
 import { useBrowserRestrictions } from "../../hooks/useBrowserRestrictions";
 import { useWebcamMonitoring } from "../../hooks/useWebcamMonitoring";
+import { useLiveFaceComparison } from "../../hooks/useLiveFaceComparison";
+import { getReferenceDescriptor } from "../../api/identityVerificationAPI";
 import { getCombinedLocationData, monitorLocationChanges } from "../../utils/locationTracking";
 
 const AssessmentPage = () => {
@@ -72,6 +74,11 @@ const AssessmentPage = () => {
   const [violationModalOpen, setViolationModalOpen] = useState(false);      // Modal open/closed
   const [currentViolationType, setCurrentViolationType] = useState(null);   // Which violation triggered modal
   const [violationCounts, setViolationCounts] = useState({});               // Local count tracking for UI
+
+  // Live face comparison state
+  const webcamRef = useRef(null);                                           // Hidden webcam for face comparison
+  const [referenceDescriptor, setReferenceDescriptor] = useState(null);     // Reference face descriptor from verification
+  const [faceComparisonReady, setFaceComparisonReady] = useState(false);    // Flag when descriptor is loaded
 
   // ==================== VIOLATION HANDLERS ====================
 
@@ -173,13 +180,79 @@ const AssessmentPage = () => {
    * - noFaceThreshold: 10000ms (warn after 10 seconds)
    * - criticalNoFaceThreshold: 30000ms (critical after 30 seconds)
    */
+  console.log('[AssessmentPage] Calling useWebcamMonitoring with proctoringInitialized:', proctoringInitialized);
   useWebcamMonitoring({
+    videoRef: webcamRef,                      // Share webcam with face comparison
     enabled: proctoringInitialized,           // Only active after proctoring starts
     interval: 5000,                           // Check every 5 seconds
     noFaceThreshold: 10000,                   // Warn if no face for 10 seconds
     criticalNoFaceThreshold: 30000,           // Critical if no face for 30 seconds
     onWarning: handleViolationWarning,        // Callback for warnings
-    onCritical: handleCriticalViolation       // Callback for critical (30s no face)
+    onCritical: handleCriticalViolation,      // Callback for critical (30s no face)
+    toast                                     // Pass toast for on-screen notifications
+  });
+
+  /**
+   * Live Face Comparison Hook
+   * Continuously compares live webcam feed with reference face descriptor
+   *
+   * What it does:
+   * - Runs face comparison every 10 seconds
+   * - Extracts descriptor from current webcam frame
+   * - Compares with reference descriptor using Euclidean distance
+   * - Distance < 0.6 = same person (match)
+   * - Distance >= 0.6 = different person (mismatch)
+   *
+   * How it works:
+   * - Uses face-api.js for descriptor extraction
+   * - Logs comparison results to backend for audit
+   * - Captures snapshots on mismatch for review
+   * - Auto-submits assessment after 3 mismatches
+   *
+   * Prerequisites:
+   * - Reference descriptor must be loaded from backend
+   * - Webcam must be accessible (hidden video element)
+   * - Face recognition models must be loaded
+   */
+  useLiveFaceComparison({
+    referenceDescriptor,                      // Reference from verification
+    webcamRef,                                // Hidden webcam video element
+    enabled: proctoringInitialized && faceComparisonReady, // Only after both are ready
+    interval: 10000,                          // Compare every 10 seconds
+    mismatchThreshold: 0.6,                   // Euclidean distance threshold
+    attemptId,                                // For logging to backend
+
+    onMatch: (details) => {
+      // Optional: Log successful matches for audit trail
+      console.log('[FaceComparison] Face verified:', details.distance.toFixed(4));
+    },
+
+    onMismatch: (details) => {
+      // Log violation to ProctorContext
+      logViolation(ViolationType.FACE_MISMATCH, {
+        matchScore: details.distance,
+        timestamp: details.timestamp,
+        matched: false
+      });
+
+      // Show warning to user
+      toast.warning('⚠️ Face mismatch detected! Ensure you are the registered test-taker.');
+
+      // Update local count for modal
+      handleViolationWarning(ViolationType.FACE_MISMATCH);
+
+      console.warn('[FaceComparison] MISMATCH DETECTED:', {
+        distance: details.distance.toFixed(4),
+        threshold: 0.6,
+        timestamp: details.timestamp
+      });
+    },
+
+    onError: (error) => {
+      // Don't show errors to user (could be temporary detection failures)
+      // Just log for debugging
+      console.error('[FaceComparison] Error:', error.message);
+    }
   });
 
   // Submit assessment function
@@ -223,7 +296,8 @@ const AssessmentPage = () => {
       console.error("Error submitting assessment:", error);
       toast.error("Failed to submit assessment. Please try again.");
     }
-  }, [answers, fullscreenExitCount, totalTimeOutsideFullscreen, resetTracking, navigate, getViolationSummary, stopProctoring, toast, assessmentId, attemptId]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [answers, fullscreenExitCount, totalTimeOutsideFullscreen, resetTracking, navigate, assessmentId, attemptId]);
 
   // Handle auto-submit from timer
   const handleAutoSubmit = useCallback(() => {
@@ -282,58 +356,245 @@ const AssessmentPage = () => {
    * Cleanup:
    * - When component unmounts, stop proctoring and send remaining violations
    */
-  useEffect(() => {
-    if (assessment && !proctoringInitialized) {
-      // Log initialization message in console (visible to developers, helps debugging)
-      console.log('%c[Proctoring] Initializing proctoring system...',
-        'color: #059669; font-weight: bold; font-size: 14px;');
 
-      // Step 1: Start proctoring session
-      // This resets violation counts, sets assessment/attempt IDs, starts batch sending interval
-      startProctoring(assessmentId, attemptId, handleViolationAutoSubmit);
 
-      // Step 2: Capture initial IP address and geolocation
-      // We need this baseline to detect if user changes location or uses VPN during assessment
-      getCombinedLocationData().then(data => {
-        if (data.ip) setInitialIP(data.ip.ip);  // Store initial IP
-        if (data.geolocation) setInitialLocation(data.geolocation);  // Store initial lat/long
-        console.log('%c[Proctoring] Location tracking initialized',
-          'color: #059669; font-weight: bold;',
-          '\nIP:', data.ip?.ip,
-          '\nLocation:', data.geolocation);
-      }).catch(err => {
-        console.error('[Proctoring] Failed to get location data:', err);
+
+  // useEffect(() => {
+  //   if (assessment && !proctoringInitialized) {
+  //     // Log initialization message in console (visible to developers, helps debugging)
+  //     console.log('%c[Proctoring] Initializing proctoring system...',
+  //       'color: #059669; font-weight: bold; font-size: 14px;');
+
+  //     // Step 1: Start proctoring session
+  //     // This resets violation counts, sets assessment/attempt IDs, starts batch sending interval
+  //     startProctoring(assessmentId, attemptId, handleViolationAutoSubmit);
+
+  //     // Step 2: Capture initial IP address and geolocation
+  //     // We need this baseline to detect if user changes location or uses VPN during assessment
+  //     getCombinedLocationData().then(data => {
+  //       if (data.ip) setInitialIP(data.ip.ip);  // Store initial IP
+  //       if (data.geolocation) setInitialLocation(data.geolocation);  // Store initial lat/long
+  //       console.log('%c[Proctoring] Location tracking initialized',
+  //         'color: #059669; font-weight: bold;',
+  //         '\nIP:', data.ip?.ip,
+  //         '\nLocation:', data.geolocation);
+  //     }).catch(err => {
+  //       console.error('[Proctoring] Failed to get location data:', err);
+  //     });
+
+  //     // Step 3: Initialize webcam stream
+  //     // Request camera access and set up video stream
+  //     navigator.mediaDevices.getUserMedia({
+  //       video: {
+  //         width: { ideal: 640 },
+  //         height: { ideal: 480 },
+  //         facingMode: 'user'
+  //       }
+  //     })
+  //       .then(stream => {
+  //         if (webcamRef.current) {
+  //           webcamRef.current.srcObject = stream;
+  //           console.log('%c[Proctoring] Webcam stream started',
+  //             'color: #059669; font-weight: bold;');
+  //         }
+  //       })
+  //       .catch(err => {
+  //         console.error('[Proctoring] Failed to access webcam:', err);
+  //         toast.error('Failed to access webcam. Please check permissions.');
+  //       });
+
+  //     // Step 4: Fetch reference face descriptor for live comparison
+  //     // This is needed for continuous face verification during assessment
+  //     getReferenceDescriptor(attemptId)
+  //       .then(response => {
+  //         if (response.data && response.data.descriptor) {
+  //           setReferenceDescriptor(response.data.descriptor);
+  //           setFaceComparisonReady(true);
+  //           console.log('%c[Proctoring] Live face comparison initialized',
+  //             'color: #059669; font-weight: bold;');
+  //         } else {
+  //           console.warn('[Proctoring] No reference descriptor found - face comparison disabled');
+  //         }
+  //       })
+  //       .catch(err => {
+  //         console.error('[Proctoring] Failed to load reference descriptor:', err);
+  //         toast.warning('Face verification not available for this session');
+  //       });
+
+  //     // Log all active restrictions (helps verify everything is working)
+  //     console.log('%c[Proctoring] All restrictions are now active!',
+  //       'color: #059669; font-weight: bold; font-size: 14px; background: #d1fae5; padding: 10px;',
+  //       '\n✓ Tab switching detection',
+  //       '\n✓ Right-click blocking',
+  //       '\n✓ Keyboard shortcuts blocking',
+  //       '\n✓ Copy/paste blocking',
+  //       '\n✓ Text selection blocking',
+  //       '\n✓ Developer tools detection',
+  //       '\n✓ Webcam monitoring',
+  //       '\n✓ Live face comparison',
+  //       '\n✓ Location tracking',
+  //       '\n✓ Fullscreen monitoring'
+  //     );
+
+  //     // Step 4: Mark proctoring as initialized
+  //     // This enables the useBrowserRestrictions and useWebcamMonitoring hooks
+  //     setProctoringInitialized(true);
+  //   }
+
+  //   // Cleanup function - runs when component unmounts or dependencies change
+  //   return () => {
+  //     if (proctoringInitialized) {
+  //       console.log('%c[Proctoring] Stopping proctoring system',
+  //         'color: #dc2626; font-weight: bold;');
+
+  //       // Stop webcam stream
+  //       if (webcamRef.current && webcamRef.current.srcObject) {
+  //         const stream = webcamRef.current.srcObject;
+  //         const tracks = stream.getTracks();
+  //         tracks.forEach(track => track.stop());
+  //         webcamRef.current.srcObject = null;
+  //         console.log('[Proctoring] Webcam stream stopped');
+  //       }
+
+  //       // Send any remaining violations to backend and clear intervals
+  //       stopProctoring();
+  //     }
+  //   };
+  // }, [assessment, proctoringInitialized, assessmentId, attemptId, startProctoring, stopProctoring, setInitialIP, setInitialLocation, handleViolationAutoSubmit]);
+
+
+/**
+ * ==================== PROCTORING INITIALIZATION ====================
+ * Initialize proctoring system when assessment loads
+ * FIXED: Use refs to prevent infinite loop from function dependencies
+ */
+
+// Add these refs at the top with your other refs (around line 80)
+const startProctoringRef = useRef(null);
+const stopProctoringRef = useRef(null);
+const setInitialIPRef = useRef(null);
+const setInitialLocationRef = useRef(null);
+const handleViolationAutoSubmitRef = useRef(null);
+
+// Sync the refs whenever the functions change (add this BEFORE the proctoring useEffect)
+useEffect(() => {
+  startProctoringRef.current = startProctoring;
+  stopProctoringRef.current = stopProctoring;
+  setInitialIPRef.current = setInitialIP;
+  setInitialLocationRef.current = setInitialLocation;
+  handleViolationAutoSubmitRef.current = handleViolationAutoSubmit;
+}, [startProctoring, stopProctoring, setInitialIP, setInitialLocation, handleViolationAutoSubmit]);
+
+// NOW the main proctoring initialization effect with STABLE dependencies
+useEffect(() => {
+  if (assessment && !proctoringInitialized) {
+    console.log('%c[Proctoring] Initializing proctoring system...',
+      'color: #059669; font-weight: bold; font-size: 14px;');
+
+    // Step 1: Start proctoring session (use ref)
+    startProctoringRef.current(assessmentId, attemptId, handleViolationAutoSubmitRef.current);
+
+    // Step 2: Capture initial IP address and geolocation (use refs)
+    getCombinedLocationData().then(data => {
+      if (data.ip) setInitialIPRef.current(data.ip.ip);
+      if (data.geolocation) setInitialLocationRef.current(data.geolocation);
+      console.log('%c[Proctoring] Location tracking initialized',
+        'color: #059669; font-weight: bold;',
+        '\nIP:', data.ip?.ip,
+        '\nLocation:', data.geolocation);
+    }).catch(err => {
+      console.error('[Proctoring] Failed to get location data:', err);
+    });
+
+    // Step 3: Initialize webcam stream
+    navigator.mediaDevices.getUserMedia({
+      video: {
+        width: { ideal: 640 },
+        height: { ideal: 480 },
+        facingMode: 'user'
+      }
+    })
+      .then(stream => {
+        if (webcamRef.current) {
+          webcamRef.current.srcObject = stream;
+          console.log('%c[Proctoring] Webcam stream started',
+            'color: #059669; font-weight: bold;',
+            '\nVideo element:', webcamRef.current,
+            '\nStream active:', stream.active,
+            '\nVideo tracks:', stream.getVideoTracks().length);
+
+          // Wait for video to be ready
+          webcamRef.current.onloadedmetadata = () => {
+            console.log('%c[Proctoring] ✓ Video metadata loaded - ready for detection',
+              'color: #059669; font-weight: bold;',
+              '\nVideo dimensions:', webcamRef.current.videoWidth, 'x', webcamRef.current.videoHeight,
+              '\nReady state:', webcamRef.current.readyState);
+          };
+        }
+      })
+      .catch(err => {
+        console.error('[Proctoring] Failed to access webcam:', err);
+        toast.error('Failed to access webcam. Please check permissions.');
       });
 
-      // Log all active restrictions (helps verify everything is working)
-      console.log('%c[Proctoring] All restrictions are now active!',
-        'color: #059669; font-weight: bold; font-size: 14px; background: #d1fae5; padding: 10px;',
-        '\n✓ Tab switching detection',
-        '\n✓ Right-click blocking',
-        '\n✓ Keyboard shortcuts blocking',
-        '\n✓ Copy/paste blocking',
-        '\n✓ Text selection blocking',
-        '\n✓ Developer tools detection',
-        '\n✓ Webcam monitoring',
-        '\n✓ Location tracking',
-        '\n✓ Fullscreen monitoring'
-      );
+    // Step 4: Fetch reference face descriptor
+    getReferenceDescriptor(attemptId)
+      .then(response => {
+        if (response.data && response.data.descriptor) {
+          setReferenceDescriptor(response.data.descriptor);
+          setFaceComparisonReady(true);
+          console.log('%c[Proctoring] Live face comparison initialized',
+            'color: #059669; font-weight: bold;');
+        } else {
+          console.warn('[Proctoring] No reference descriptor found - face comparison disabled');
+        }
+      })
+      .catch(err => {
+        console.error('[Proctoring] Failed to load reference descriptor:', err);
+        toast.warning('Face verification not available for this session');
+      });
 
-      // Step 3: Mark proctoring as initialized
-      // This enables the useBrowserRestrictions and useWebcamMonitoring hooks
-      setProctoringInitialized(true);
-    }
+    console.log('%c[Proctoring] All restrictions are now active!',
+      'color: #059669; font-weight: bold; font-size: 14px; background: #d1fae5; padding: 10px;',
+      '\n✓ Tab switching detection',
+      '\n✓ Right-click blocking',
+      '\n✓ Keyboard shortcuts blocking',
+      '\n✓ Copy/paste blocking',
+      '\n✓ Text selection blocking',
+      '\n✓ Developer tools detection',
+      '\n✓ Webcam monitoring',
+      '\n✓ Live face comparison',
+      '\n✓ Location tracking',
+      '\n✓ Fullscreen monitoring'
+    );
 
-    // Cleanup function - runs when component unmounts or dependencies change
-    return () => {
-      if (proctoringInitialized) {
-        console.log('%c[Proctoring] Stopping proctoring system',
-          'color: #dc2626; font-weight: bold;');
-        // Send any remaining violations to backend and clear intervals
-        stopProctoring();
+    // Mark proctoring as initialized
+    setProctoringInitialized(true);
+  }
+
+  // Cleanup function
+  return () => {
+    if (proctoringInitialized) {
+      console.log('%c[Proctoring] Stopping proctoring system',
+        'color: #dc2626; font-weight: bold;');
+
+      // Stop webcam stream
+      if (webcamRef.current && webcamRef.current.srcObject) {
+        const stream = webcamRef.current.srcObject;
+        const tracks = stream.getTracks();
+        tracks.forEach(track => track.stop());
+        webcamRef.current.srcObject = null;
+        console.log('[Proctoring] Webcam stream stopped');
       }
-    };
-  }, [assessment, proctoringInitialized, assessmentId, attemptId, startProctoring, stopProctoring, setInitialIP, setInitialLocation, handleViolationAutoSubmit]);
+
+      // Send remaining violations (use ref)
+      stopProctoringRef.current();
+    }
+  };
+  // FIXED: Only depend on stable values (IDs and flags)
+}, [assessment, proctoringInitialized, assessmentId, attemptId]);
+
+
 
   /**
    * ==================== LOCATION MONITORING ====================
@@ -511,6 +772,33 @@ const AssessmentPage = () => {
 
   return (
     <div className="min-h-screen bg-gray-50">
+      {/* Webcam Preview - Bottom Right Corner */}
+      {/* Shows live feed during assessment for user reference */}
+      {/* Also used by face comparison and monitoring hooks */}
+      {proctoringInitialized && (
+        <div
+          className="fixed bottom-4 right-4 z-50 rounded-lg overflow-hidden shadow-2xl border-4 border-blue-500"
+          style={{
+            width: '240px',
+            height: '180px',
+            backgroundColor: '#000'
+          }}
+        >
+          <video
+            ref={webcamRef}
+            autoPlay
+            playsInline
+            muted
+            className="w-full h-full object-cover mirror"
+            style={{ transform: 'scaleX(-1)' }}
+          />
+          <div className="absolute top-2 left-2 bg-red-600 text-white text-xs px-2 py-1 rounded font-semibold flex items-center gap-1">
+            <span className="inline-block w-2 h-2 bg-white rounded-full animate-pulse"></span>
+            LIVE
+          </div>
+        </div>
+      )}
+
       {/* Security Watermark */}
       <SecurityWatermark
         assessmentId={assessmentId}

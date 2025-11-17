@@ -2,6 +2,8 @@ import express from "express";
 import {
   uploadFaceCapture,
   uploadAudioRecording,
+  getReferenceDescriptor,
+  logFaceComparison,
 } from "../controllers/identityVerificationController.js";
 import { uploadFaceImage, uploadAudio } from "../config/multer.config.js";
 import { authenticateCandidate } from "../middlewares/auth.js";
@@ -37,5 +39,30 @@ router.post(
   uploadAudioRecording // Controller function
 );
 
+// ============================================================
+// GET REFERENCE FACE DESCRIPTOR ENDPOINT
+// ============================================================
+// GET /api/v1/identity-verification/:attemptId/descriptor
+// Retrieve stored face descriptor for live comparison during assessment
+router.get(
+  "/:attemptId/descriptor",
+  authenticateCandidate, // Requires valid JWT token
+  getReferenceDescriptor // Controller function
+);
+
+// ============================================================
+// LOG FACE COMPARISON ENDPOINT
+// ============================================================
+// POST /api/v1/identity-verification/:attemptId/comparison-log
+// Log face comparison results during assessment
+router.post(
+  "/:attemptId/comparison-log",
+  // authenticateCandidate, // Requires valid JWT token
+  logFaceComparison // Controller function
+);
+
+
 export default router;
+
+
 

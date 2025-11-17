@@ -329,3 +329,63 @@ export const getAttemptDetails = asyncHandler(async (req, res) => {
 
   return sendSuccess(res, attempt, "Attempt details fetched successfully");
 });
+
+
+// log violation controller function
+
+export const logViolation = asyncHandler(async (req, res) => {
+  const { assessmentId, attemptId } = req.params;
+  const { type, timestamp, details, severity, count } = req.body;
+
+  console.log("[logViolation] Logging violation:", {
+    attemptId,
+    type,
+    severity,
+    count,
+  });
+
+  try {
+    // Get the proctoring session
+    const session = await prisma.proctoringSession.findFirst({
+      where: { attemptId },
+      orderBy: { sessionStartedAt: "desc" },
+    });
+
+    if (!session) {
+      return sendError(res, "Proctoring session not found", 404);
+    }
+
+    // Create violation log
+    const violation = await prisma.proctoringLog.create({
+      data: {
+        sessionId: session.id,
+        candidateId: req.candidate.id,
+        eventType: "VIOLATION",
+        violationType: type,
+        severity: severity || "MEDIUM",
+        isViolation: true,
+        countsTowardLimit: severity === "CRITICAL" || severity === "HIGH",
+        timestamp: new Date(timestamp),
+        metadata: {
+          ...details,
+          violationNumber: count,
+        },
+      },
+    });
+
+    // Update session violation counts
+    await prisma.proctoringSession.update({
+      where: { id: session.id },
+      data: {
+        totalViolations: { increment: 1 },
+        criticalViolations:
+          severity === "CRITICAL" ? { increment: 1 } : undefined,
+      },
+    });
+
+    return sendSuccess(res, { violation }, "Violation logged successfully");
+  } catch (error) {
+    console.error("[logViolation] Error:", error);
+    throw error;
+  }
+});

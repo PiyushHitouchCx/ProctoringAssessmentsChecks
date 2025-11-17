@@ -199,17 +199,23 @@ const WebcamCapture = ({ attemptId, onSuccess }) => {
 
       console.log('[WebCamCheck] Image validation passed');
 
+      // Re-extract descriptor from captured image to ensure it's fresh
+      console.log('[WebCamCheck] Re-extracting descriptor for upload...');
+      const freshDescriptor = await extractDescriptor(imgSrc);
+
       // Convert base64 to File and upload
       const imageFile = dataUrlToFile(imgSrc, "face.jpg");
 
-      // Note: descriptor is extracted and can be sent to backend for face comparison
-      // during proctoring. For now, we just upload the image.
-      // TODO: Modify uploadFaceCapture API to accept descriptor when backend is ready
-      if (descriptor) {
-        console.log('[WebCamCheck] Face descriptor ready for backend:', descriptorToArray(descriptor).slice(0, 5), '...');
+      // Convert descriptor to array for backend storage
+      const descriptorArray = freshDescriptor ? descriptorToArray(freshDescriptor) : null;
+
+      if (descriptorArray) {
+        console.log('[WebCamCheck] Sending face descriptor to backend:', descriptorArray.slice(0, 5), '...');
+      } else {
+        console.warn('[WebCamCheck] No descriptor available - face comparison may not work during assessment');
       }
 
-      const result = await uploadFaceCapture(attemptId, imageFile);
+      const result = await uploadFaceCapture(attemptId, imageFile, descriptorArray);
 
       setUploading(false);
       if (result.success) {

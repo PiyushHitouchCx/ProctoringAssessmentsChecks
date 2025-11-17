@@ -52,6 +52,93 @@ export function hasGoodConfidence(face, threshold = 0.6) {
   return face.probability >= threshold;
 }
 
+/**
+ * Check if face is looking at the screen using landmark analysis
+ * Detects if user's head is turned away or looking in different direction
+ *
+ * @param {Object} face - Face object from BlazeFace with landmarks
+ * @returns {boolean} - True if face is looking at screen, false if looking away
+ */
+export function isFaceLookingAtScreen(face) {
+  // If no landmarks available, we can't determine orientation
+  if (!face.landmarks || face.landmarks.length < 6) {
+    console.warn('[isFaceLookingAtScreen] Insufficient landmarks for orientation check');
+    return true; // Assume looking at screen if we can't verify (benefit of doubt)
+  }
+
+  // BlazeFace landmark indices:
+  // 0: Right eye, 1: Left eye, 2: Nose, 3: Mouth, 4: Right ear, 5: Left ear
+  const rightEye = face.landmarks[0];
+  const leftEye = face.landmarks[1];
+  const nose = face.landmarks[2];
+
+  // Calculate eye distance (horizontal distance between eyes)
+  const eyeDistanceX = Math.abs(leftEye[0] - rightEye[0]);
+  const eyeDistanceY = Math.abs(leftEye[1] - rightEye[1]);
+
+  // Calculate face bounding box dimensions
+  const faceWidth = face.bottomRight[0] - face.topLeft[0];
+  const faceHeight = face.bottomRight[1] - face.topLeft[1];
+
+  // 1. Eye Distance Check
+  // When face is looking straight, eyes should be roughly 30-40% of face width apart
+  // If eyes are too close together (< 25%), head is likely turned sideways
+  const eyeDistanceRatio = eyeDistanceX / faceWidth;
+  if (eyeDistanceRatio < 0.25) {
+    console.log('[FaceOrientation] Eyes too close - head turned sideways', eyeDistanceRatio.toFixed(2));
+    return false;
+  }
+
+  // 2. Eye Alignment Check
+  // When looking straight, eyes should be roughly on same horizontal level
+  // If Y-distance is too large (> 15% of face height), head is tilted or looking up/down
+  const eyeAlignmentRatio = eyeDistanceY / faceHeight;
+  if (eyeAlignmentRatio > 0.15) {
+    console.log('[FaceOrientation] Eyes misaligned - head tilted', eyeAlignmentRatio.toFixed(2));
+    return false;
+  }
+
+  // 3. Nose Position Check
+  // Nose should be centered between the eyes when looking straight
+  // Calculate midpoint between eyes
+  const eyeMidpointX = (leftEye[0] + rightEye[0]) / 2;
+  const eyeMidpointY = (leftEye[1] + rightEye[1]) / 2;
+
+  // Calculate nose offset from eye midpoint
+  const noseOffsetX = Math.abs(nose[0] - eyeMidpointX);
+
+  // Nose should be within 20% of eye distance horizontally (allows for slight turns)
+  const noseHorizontalRatio = noseOffsetX / eyeDistanceX;
+  if (noseHorizontalRatio > 0.3) {
+    console.log('[FaceOrientation] Nose offset horizontally - head turned left/right', noseHorizontalRatio.toFixed(2));
+    return false;
+  }
+
+  // 4. Nose-to-Eye Distance Check
+  // When looking straight, nose should be below eyes by a reasonable amount
+  // If nose is too close to eye level or above, person might be looking down/up
+  const noseToEyeDistance = nose[1] - eyeMidpointY;
+
+  // Nose should be between 5% and 30% of face height below eye level
+  const noseVerticalRatio = noseToEyeDistance / faceHeight;
+  if (noseVerticalRatio < 0.05 || noseVerticalRatio > 0.35) {
+    console.log('[FaceOrientation] Nose-eye distance unusual - looking up/down', noseVerticalRatio.toFixed(2));
+    return false;
+  }
+
+  // 5. Face Aspect Ratio Check
+  // When face is frontal, width/height ratio should be around 0.7-0.9
+  // If ratio deviates significantly, face is turned
+  const aspectRatio = faceWidth / faceHeight;
+  if (aspectRatio < 0.6 || aspectRatio > 1.0) {
+    console.log('[FaceOrientation] Face aspect ratio unusual - head turned', aspectRatio.toFixed(2));
+    return false;
+  }
+
+  // All checks passed - face is looking at screen
+  return true;
+}
+
 export function getPositioningHints(face, videoWidth, videoHeight) {
   const faceCenterX = (face.topLeft[0] + face.bottomRight[0]) / 2;
   const faceCenterY = (face.topLeft[1] + face.bottomRight[1]) / 2;
@@ -82,13 +169,14 @@ export const ValidationStatus = {
   NO_FACE: 'NO_FACE',
   MULTIPLE_FACES: 'MULTIPLE_FACES',
   LOW_CONFIDENCE: 'LOW_CONFIDENCE',
+  LOOKING_AWAY: 'LOOKING_AWAY',
   NOT_CENTERED: 'NOT_CENTERED',
   TOO_FAR: 'TOO_FAR',
   TOO_CLOSE: 'TOO_CLOSE'
 };
 
 
-export function getValidationStatus(faces, videoWidth, videoHeight) {
+export function getValidationStatus(faces, videoWidth, videoHeight, skipLookingAwayCheck = false) {
   // No face detected
   if (faces.length === 0) {
     return {
@@ -118,6 +206,17 @@ export function getValidationStatus(faces, videoWidth, videoHeight) {
       status: ValidationStatus.LOW_CONFIDENCE,
       message: 'Face not clear. Ensure good lighting and face the camera.',
       icon: '💡'
+    };
+  }
+
+  // Face orientation - check if looking at screen
+  // ONLY check during assessment proctoring, NOT during initial webcam verification
+  if (!skipLookingAwayCheck && !isFaceLookingAtScreen(face)) {
+    return {
+      isValid: false,
+      status: ValidationStatus.LOOKING_AWAY,
+      message: 'Please look directly at the screen.',
+      icon: '👀'
     };
   }
 
